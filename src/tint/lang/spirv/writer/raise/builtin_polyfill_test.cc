@@ -4309,6 +4309,253 @@ TEST_F(SpirvWriter_BuiltinPolyfillTest, InputAttachmentLoad_Multisampled) {
 }
 // tint-tbdr: end spirv-msaa-input-attachment-test
 
+// tint-tbdr: begin spirv-msaa-input-attachment-per-binding-test
+TEST_F(SpirvWriter_BuiltinPolyfillTest, InputAttachmentLoad_PerBinding_Mixed) {
+    auto* ia_ms = b.Var("ia_ms", ty.ptr(handle, ty.input_attachment(ty.f32()), read));
+    ia_ms->SetBindingPoint(0, 0);
+    ia_ms->SetInputAttachmentIndex(0);
+    mod.root_block->Append(ia_ms);
+    auto* ia_ss = b.Var("ia_ss", ty.ptr(handle, ty.input_attachment(ty.f32()), read));
+    ia_ss->SetBindingPoint(0, 1);
+    ia_ss->SetInputAttachmentIndex(1);
+    mod.root_block->Append(ia_ss);
+
+    auto* sample_idx = b.FunctionParam("sample_idx", ty.u32());
+    auto* func = b.Function("foo", ty.vec4f());
+    func->SetParams({sample_idx});
+    b.Append(func->Block(), [&] {
+        auto* ms = b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia_ms),
+                          sample_idx);
+        auto* ss = b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia_ss));
+        b.Return(func, b.Add(ms, ss));
+    });
+
+    auto* src = R"(
+$B1: {  # root
+  %ia_ms:ptr<handle, input_attachment<f32>, read> = var @binding_point(0, 0) @input_attachment_index(0)
+  %ia_ss:ptr<handle, input_attachment<f32>, read> = var @binding_point(0, 1) @input_attachment_index(1)
+}
+
+%foo = func(%sample_idx:u32):vec4<f32> {
+  $B2: {
+    %5:input_attachment<f32> = load %ia_ms
+    %6:vec4<f32> = inputAttachmentLoad %5, %sample_idx
+    %7:input_attachment<f32> = load %ia_ss
+    %8:vec4<f32> = inputAttachmentLoad %7
+    %9:vec4<f32> = add %6, %8
+    ret %9
+  }
+}
+)";
+    EXPECT_EQ(src, str());
+
+    auto* expect = R"(
+$B1: {  # root
+  %ia_ms:ptr<handle, spirv.image<f32, subpass_data, not_depth, non_arrayed, multi_sampled, rw_op_compatible, undefined, read_write>, read> = var @binding_point(0, 0) @input_attachment_index(0)
+  %ia_ss:ptr<handle, spirv.image<f32, subpass_data, not_depth, non_arrayed, single_sampled, rw_op_compatible, undefined, read_write>, read> = var @binding_point(0, 1) @input_attachment_index(1)
+}
+
+%foo = func(%sample_idx:u32):vec4<f32> {
+  $B2: {
+    %5:spirv.image<f32, subpass_data, not_depth, non_arrayed, multi_sampled, rw_op_compatible, undefined, read_write> = load %ia_ms
+    %6:vec4<f32> = spirv.image_read %5, vec2<i32>(0i), 64u, %sample_idx
+    %7:spirv.image<f32, subpass_data, not_depth, non_arrayed, single_sampled, rw_op_compatible, undefined, read_write> = load %ia_ss
+    %8:vec4<f32> = spirv.image_read %7, vec2<i32>(0i)
+    %9:vec4<f32> = add %6, %8
+    ret %9
+  }
+}
+)";
+
+    PolyfillConfig config{.multisampled_input_attachments = {ia_ms}};
+    Run(BuiltinPolyfill, config);
+
+    EXPECT_EQ(expect, str());
+}
+
+TEST_F(SpirvWriter_BuiltinPolyfillTest, InputAttachmentLoad_PerBinding_ThroughParameter) {
+    auto* ia_ms = b.Var("ia_ms", ty.ptr(handle, ty.input_attachment(ty.f32()), read));
+    ia_ms->SetBindingPoint(0, 0);
+    ia_ms->SetInputAttachmentIndex(0);
+    mod.root_block->Append(ia_ms);
+    auto* ia_ss = b.Var("ia_ss", ty.ptr(handle, ty.input_attachment(ty.f32()), read));
+    ia_ss->SetBindingPoint(0, 1);
+    ia_ss->SetInputAttachmentIndex(1);
+    mod.root_block->Append(ia_ss);
+
+    // A helper that reads the multisampled input attachment through a parameter.
+    auto* t = b.FunctionParam("t", ty.input_attachment(ty.f32()));
+    auto* s = b.FunctionParam("s", ty.u32());
+    auto* helper = b.Function("helper", ty.vec4f());
+    helper->SetParams({t, s});
+    b.Append(helper->Block(), [&] {
+        b.Return(helper, b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, t, s));
+    });
+
+    auto* func = b.Function("foo", ty.vec4f());
+    b.Append(func->Block(), [&] {
+        auto* ms = b.Call(ty.vec4f(), helper, b.Load(ia_ms), 0_u);
+        auto* ss = b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia_ss));
+        b.Return(func, b.Add(ms, ss));
+    });
+
+    auto* expect = R"(
+$B1: {  # root
+  %ia_ms:ptr<handle, spirv.image<f32, subpass_data, not_depth, non_arrayed, multi_sampled, rw_op_compatible, undefined, read_write>, read> = var @binding_point(0, 0) @input_attachment_index(0)
+  %ia_ss:ptr<handle, spirv.image<f32, subpass_data, not_depth, non_arrayed, single_sampled, rw_op_compatible, undefined, read_write>, read> = var @binding_point(0, 1) @input_attachment_index(1)
+}
+
+%helper = func(%t:spirv.image<f32, subpass_data, not_depth, non_arrayed, multi_sampled, rw_op_compatible, undefined, read_write>, %s:u32):vec4<f32> {
+  $B2: {
+    %6:vec4<f32> = spirv.image_read %t, vec2<i32>(0i), 64u, %s
+    ret %6
+  }
+}
+%foo = func():vec4<f32> {
+  $B3: {
+    %8:spirv.image<f32, subpass_data, not_depth, non_arrayed, multi_sampled, rw_op_compatible, undefined, read_write> = load %ia_ms
+    %9:vec4<f32> = call %helper, %8, 0u
+    %10:spirv.image<f32, subpass_data, not_depth, non_arrayed, single_sampled, rw_op_compatible, undefined, read_write> = load %ia_ss
+    %11:vec4<f32> = spirv.image_read %10, vec2<i32>(0i)
+    %12:vec4<f32> = add %9, %11
+    ret %12
+  }
+}
+)";
+
+    PolyfillConfig config{.multisampled_input_attachments = {ia_ms}};
+    Run(BuiltinPolyfill, config);
+
+    EXPECT_EQ(expect, str());
+}
+
+TEST_F(SpirvWriter_BuiltinPolyfillTest, InputAttachmentLoad_PerBinding_BoolOverridesList) {
+    auto* ia = b.Var("ia", ty.ptr(handle, ty.input_attachment(ty.f32()), read));
+    ia->SetBindingPoint(0, 1);
+    ia->SetInputAttachmentIndex(0);
+    mod.root_block->Append(ia);
+
+    auto* func = b.Function("foo", ty.vec4f());
+    b.Append(func->Block(), [&] {
+        b.Return(func,
+                 b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia), 0_u));
+    });
+
+    auto* expect = R"(
+$B1: {  # root
+  %ia:ptr<handle, spirv.image<f32, subpass_data, not_depth, non_arrayed, multi_sampled, rw_op_compatible, undefined, read_write>, read> = var @binding_point(0, 1) @input_attachment_index(0)
+}
+
+%foo = func():vec4<f32> {
+  $B2: {
+    %3:spirv.image<f32, subpass_data, not_depth, non_arrayed, multi_sampled, rw_op_compatible, undefined, read_write> = load %ia
+    %4:vec4<f32> = spirv.image_read %3, vec2<i32>(0i), 64u, 0u
+    ret %4
+  }
+}
+)";
+
+    // The variable is not in the multisampled set, but the module-wide flag makes it multisampled.
+    PolyfillConfig config{.multisampled_input_attachment = true,
+                          .multisampled_input_attachments = {}};
+    Run(BuiltinPolyfill, config);
+
+    EXPECT_EQ(expect, str());
+}
+
+TEST_F(SpirvWriter_BuiltinPolyfillTest, InputAttachmentLoad_PerBinding_ParameterReceivesBothKinds) {
+    auto* ia_ms = b.Var("ia_ms", ty.ptr(handle, ty.input_attachment(ty.f32()), read));
+    ia_ms->SetBindingPoint(0, 0);
+    ia_ms->SetInputAttachmentIndex(0);
+    mod.root_block->Append(ia_ms);
+    auto* ia_ss = b.Var("ia_ss", ty.ptr(handle, ty.input_attachment(ty.f32()), read));
+    ia_ss->SetBindingPoint(0, 1);
+    ia_ss->SetInputAttachmentIndex(1);
+    mod.root_block->Append(ia_ss);
+
+    auto* t = b.FunctionParam("t", ty.input_attachment(ty.f32()));
+    auto* helper = b.Function("helper", ty.vec4f());
+    helper->SetParams({t});
+    b.Append(helper->Block(), [&] {
+        b.Return(helper, b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, t));
+    });
+
+    auto* func = b.Function("foo", ty.vec4f());
+    b.Append(func->Block(), [&] {
+        auto* a = b.Call(ty.vec4f(), helper, b.Load(ia_ms));
+        auto* c = b.Call(ty.vec4f(), helper, b.Load(ia_ss));
+        b.Return(func, b.Add(a, c));
+    });
+
+    PolyfillConfig config{.multisampled_input_attachments = {ia_ms}};
+    auto result = RunWithFailure(BuiltinPolyfill, config);
+    ASSERT_NE(result, Success);
+    EXPECT_EQ(result.Failure().reason,
+              "a function parameter receives both a multisampled input_attachment at @group(0) "
+              "@binding(0) and a single-sampled input_attachment at @group(0) @binding(1); the "
+              "SPIR-V backend cannot lower it to one image type");
+}
+
+TEST_F(SpirvWriter_BuiltinPolyfillTest, InputAttachmentLoad_PerBinding_ListedRequiresSampleIndex) {
+    auto* ia = b.Var("ia", ty.ptr(handle, ty.input_attachment(ty.f32()), read));
+    ia->SetBindingPoint(0, 2);
+    ia->SetInputAttachmentIndex(0);
+    mod.root_block->Append(ia);
+
+    auto* func = b.Function("foo", ty.vec4f());
+    b.Append(func->Block(), [&] {
+        b.Return(func, b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia)));
+    });
+
+    PolyfillConfig config{.multisampled_input_attachments = {ia}};
+    auto result = RunWithFailure(BuiltinPolyfill, config);
+    ASSERT_NE(result, Success);
+    EXPECT_EQ(result.Failure().reason,
+              "inputAttachmentLoad on a multisampled input_attachment at @group(0) @binding(2) "
+              "requires an explicit sample index");
+}
+
+TEST_F(SpirvWriter_BuiltinPolyfillTest, InputAttachmentLoad_PerBinding_UnlistedRejectsSampleIndex) {
+    auto* ia = b.Var("ia", ty.ptr(handle, ty.input_attachment(ty.f32()), read));
+    ia->SetBindingPoint(0, 3);
+    ia->SetInputAttachmentIndex(0);
+    mod.root_block->Append(ia);
+
+    auto* func = b.Function("foo", ty.vec4f());
+    b.Append(func->Block(), [&] {
+        b.Return(func,
+                 b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia), 1_u));
+    });
+
+    PolyfillConfig config{.multisampled_input_attachments = {}};
+    auto result = RunWithFailure(BuiltinPolyfill, config);
+    ASSERT_NE(result, Success);
+    EXPECT_EQ(result.Failure().reason,
+              "multisampled inputAttachmentLoad on a single-sampled input_attachment at @group(0) "
+              "@binding(3) requires the multisampled_input_attachment option or its binding "
+              "point in multisampled_input_attachments");
+}
+TEST_F(SpirvWriter_BuiltinPolyfillTest, InputAttachmentLoad_PerBinding_UnreachedParameterChecked) {
+    // The polyfill checks values that no variable reaches against the module-wide flag, so a
+    // mismatching load fails cleanly instead of reaching an assertion in the lowering.
+    auto* t = b.FunctionParam("t", ty.input_attachment(ty.f32()));
+    auto* s = b.FunctionParam("s", ty.u32());
+    auto* func = b.Function("foo", ty.vec4f());
+    func->SetParams({t, s});
+    b.Append(func->Block(), [&] {
+        b.Return(func, b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, t, s));
+    });
+
+    PolyfillConfig config;
+    auto result = RunWithFailure(BuiltinPolyfill, config);
+    ASSERT_NE(result, Success);
+    EXPECT_EQ(result.Failure().reason,
+              "multisampled inputAttachmentLoad on a single-sampled input_attachment requires the "
+              "multisampled_input_attachment option or its binding point in "
+              "multisampled_input_attachments");
+}
+// tint-tbdr: end spirv-msaa-input-attachment-per-binding-test
+
 TEST_F(SpirvWriter_BuiltinPolyfillTest, SubgroupShuffle_WithoutRobustness) {
     auto* func = b.Function("foo", ty.void_(), core::ir::Function::PipelineStage::kFragment);
     b.Append(func->Block(), [&] {

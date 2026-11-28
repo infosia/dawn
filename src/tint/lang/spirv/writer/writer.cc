@@ -40,6 +40,9 @@
 #include "src/tint/lang/core/type/u16.h"
 #include "src/tint/lang/spirv/writer/common/option_helpers.h"
 #include "src/tint/lang/spirv/writer/printer/printer.h"
+// tint-tbdr: begin spirv-msaa-input-attachment-can-generate
+#include "src/tint/lang/spirv/writer/raise/builtin_polyfill.h"
+// tint-tbdr: end spirv-msaa-input-attachment-can-generate
 #include "src/tint/lang/spirv/writer/raise/raise.h"
 #include "src/tint/utils/internal_limits.h"
 
@@ -151,23 +154,26 @@ Result<SuccessType> CanGenerate(const core::ir::Module& ir, const Options& optio
         if (call->Func() == core::BuiltinFn::kPrint) {
             return Failure("print is not supported by the SPIR-V backend");
         }
-
-        // tint-tbdr: begin spirv-msaa-input-attachment-can-generate
-        if (call->Func() == core::BuiltinFn::kInputAttachmentLoad) {
-            if (options.multisampled_input_attachment) {
-                if (call->Args().size() != 2) {
-                    return Failure(
-                        "inputAttachmentLoad on a multisampled input_attachment requires an "
-                        "explicit sample index");
-                }
-            } else if (call->Args().size() > 1) {
-                return Failure(
-                    "multisampled inputAttachmentLoad requires the multisampled_input_attachment "
-                    "option");
-            }
-        }
-        // tint-tbdr: end spirv-msaa-input-attachment-can-generate
     }
+
+    // tint-tbdr: begin spirv-msaa-input-attachment-can-generate
+    // Check each inputAttachmentLoad against the input attachment it reads: two arguments require
+    // a multisampled input attachment, one argument a single-sampled one. The module still holds
+    // the WGSL source binding points here, which is the space `multisampled_input_attachments`
+    // uses. Raise selects the multisampled variables with the same helper from the same source
+    // binding points (before BindingRemapper), so this check and the lowering cannot disagree.
+    // Values that no module-scope variable reaches (dead helpers) are not checked here: they are
+    // removed by SingleEntryPoint before lowering.
+    {
+        auto sampling = raise::ResolveInputAttachmentSampling(
+            ir, options.multisampled_input_attachment,
+            raise::MultisampledInputAttachmentVars(ir, options.multisampled_input_attachments),
+            /* check_unreached */ false);
+        if (sampling != Success) {
+            return sampling.Failure();
+        }
+    }
+    // tint-tbdr: end spirv-msaa-input-attachment-can-generate
 
     TINT_CHECK_RESULT(ValidateBindingOptions(options));
 

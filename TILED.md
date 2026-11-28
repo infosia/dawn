@@ -203,14 +203,33 @@ shared surface — so it lands after MSL and keeps its generated diff isolated.
 resolver (more divergence); the option approach mirrors
 `multisampled_framebuffer_fetch` and is cheapest.
 
-**Constraint (consequence of the option approach).** `multisampled_input_attachment`
-is a single module-wide flag, so single-sampled and multisampled input
-attachments cannot be mixed in one module — the same limitation as
-`multisampled_framebuffer_fetch`. Because the 2-arg overload is resolvable
-whenever the extension is enabled (independent of the option), the SPIR-V
-writer's `CanGenerate` rejects an arity/option mismatch with a clean `Failure`
-(2-arg call without the option, or the option set with a 1-arg call) so the
-backend never ICEs on otherwise-valid WGSL.
+**Per-binding multisampling.** `multisampled_input_attachment` stays as a
+module-wide flag: when it is `true`, every input attachment is multisampled. A
+second option, `std::vector<BindingPoint> multisampled_input_attachments`, lists
+the multisampled input attachments by their WGSL source binding points. An
+input attachment is multisampled when the flag is set or its binding point is
+listed, so single-sampled and multisampled input attachments may be mixed in one
+module.
+
+`MultisampledInputAttachmentVars` turns the list into the set of module-scope
+input attachment variables whose source binding point is listed. `raise.cc` calls
+it before `BindingRemapper` and hands the polyfill that variable set, so a binding
+remap can never move another variable onto a listed point.
+`ResolveInputAttachmentSampling` (in `builtin_polyfill`) starts from those
+variables and follows their uses (loads, lets, accesses, and calls into user
+functions), so each value is lowered to a multisampled or a single-sampled
+`SubpassData` image, even when both kinds share the same `T`. The `Sample` image
+operand follows the image type.
+
+Because the 2-arg overload is resolvable whenever the extension is enabled, the
+SPIR-V writer's `CanGenerate` builds the same variable set from the same source
+binding points and runs the same resolver. It rejects, with a clean `Failure`
+naming the binding: a 2-arg call on a single-sampled attachment, a 1-arg call on
+a multisampled one, and a function parameter that receives both kinds (a later
+DirectVariableAccess pass could specialize such a helper per root variable).
+`CanGenerate` skips values that no variable reaches (dead helpers, which
+`SingleEntryPoint` removes before lowering); the polyfill still checks them and
+fails cleanly. The backend never ICEs on otherwise-valid WGSL.
 
 ## Phase 4 — e2e fixtures + docs
 

@@ -29,6 +29,11 @@
 
 #include <utility>
 #include <vector>
+// tint-tbdr: begin spirv-msaa-input-attachment-per-binding-include
+#include <algorithm>
+#include <string>
+#include <unordered_set>
+// tint-tbdr: end spirv-msaa-input-attachment-per-binding-include
 
 #include "spirv/unified1/spirv.h"
 #include "src/tint/lang/core/enums.h"
@@ -39,6 +44,12 @@
 #include "src/tint/lang/core/ir/module.h"
 #include "src/tint/lang/core/ir/validator/validate.h"
 #include "src/tint/lang/core/ir/value.h"
+// tint-tbdr: begin spirv-msaa-input-attachment-per-binding-include
+#include "src/tint/lang/core/ir/function.h"
+#include "src/tint/lang/core/ir/user_call.h"
+#include "src/tint/lang/core/ir/var.h"
+#include "src/tint/lang/core/type/pointer.h"
+// tint-tbdr: end spirv-msaa-input-attachment-per-binding-include
 #include "src/tint/lang/core/type/binding_array.h"
 #include "src/tint/lang/core/type/builtin_structs.h"
 #include "src/tint/lang/core/type/depth_multisampled_texture.h"
@@ -198,6 +209,21 @@ struct State {
     /// The type manager.
     core::type::Manager& ty{ir.Types()};
 
+    // tint-tbdr: begin spirv-msaa-input-attachment-per-binding-state
+    /// The sampling of each input attachment value, resolved before any type is replaced.
+    InputAttachmentSamplingMap input_attachment_sampling{};
+
+    /// @param value a value whose type may hold an input attachment
+    /// @returns `true` if @p value is lowered to a multisampled `SubpassData` image
+    bool IsMultisampledInputAttachment(const core::ir::Value* value) const {
+        auto it = input_attachment_sampling.find(value);
+        if (it != input_attachment_sampling.end()) {
+            return it->second.multisampled;
+        }
+        return config.multisampled_input_attachment;
+    }
+    // tint-tbdr: end spirv-msaa-input-attachment-per-binding-state
+
     /// Module-scoped variable for subgroup invocation id.
     core::ir::Var* subgroup_invocation_id_ = nullptr;
     /// Module-scoped variable for the last active subgroup id.
@@ -212,8 +238,8 @@ struct State {
         for (auto fn : ir.functions) {
             for (auto* param : fn->Params()) {
                 // tint-tbdr: begin spirv-msaa-input-attachment-replacement-callsite
-                if (auto* replacement =
-                        ReplacementType(ty, param->Type(), config.multisampled_input_attachment)) {
+                if (auto* replacement = ReplacementType(ty, param->Type(),
+                                                        IsMultisampledInputAttachment(param))) {
                     param->SetType(replacement);
                 }
                 // tint-tbdr: end spirv-msaa-input-attachment-replacement-callsite
@@ -236,8 +262,8 @@ struct State {
             // Replace types for instruction results if necessary
             for (auto* result : inst->Results()) {
                 // tint-tbdr: begin spirv-msaa-input-attachment-replacement-callsite
-                if (auto* replacement =
-                        ReplacementType(ty, result->Type(), config.multisampled_input_attachment)) {
+                if (auto* replacement = ReplacementType(ty, result->Type(),
+                                                        IsMultisampledInputAttachment(result))) {
                     result->SetType(replacement);
                 }
                 // tint-tbdr: end spirv-msaa-input-attachment-replacement-callsite
@@ -1748,10 +1774,184 @@ struct State {
 
 }  // namespace
 
+// tint-tbdr: begin spirv-msaa-input-attachment-per-binding-resolve
+namespace {
+
+/// @param type the type to check
+/// @returns `true` if @p type is an input attachment, or a pointer to, binding array of, or
+/// resource table of one. This unwraps the same wrappers as `ReplacementType()`, so every value
+/// whose type that function rewrites to a `SubpassData` image is tracked here.
+bool HoldsInputAttachment(const core::type::Type* type) {
+    if (auto* ptr = type->As<core::type::Pointer>()) {
+        type = ptr->StoreType();
+    }
+    if (auto* arr = type->As<core::type::BindingArray>()) {
+        type = arr->ElemType();
+    }
+    if (auto* table = type->As<core::type::ResourceTable>()) {
+        type = table->GetBindingType();
+    }
+    return type->Is<core::type::InputAttachment>();
+}
+
+/// @param sampling the sampling of an input attachment value
+/// @returns a description of the input attachment for diagnostics
+std::string DescribeInputAttachment(const InputAttachmentSampling& sampling) {
+    if (sampling.binding_point.has_value()) {
+        return "input_attachment at @group(" + std::to_string(sampling.binding_point->group) +
+               ") @binding(" + std::to_string(sampling.binding_point->binding) + ")";
+    }
+    return "input_attachment";
+}
+
+}  // namespace
+
+std::unordered_set<const core::ir::Var*> MultisampledInputAttachmentVars(
+    const core::ir::Module& module,
+    const std::vector<BindingPoint>& multisampled_binding_points) {
+    std::unordered_set<const core::ir::Var*> vars;
+    if (multisampled_binding_points.empty() || module.root_block == nullptr) {
+        return vars;
+    }
+    for (auto* inst : *module.root_block) {
+        auto* var = inst->As<core::ir::Var>();
+        if (!var || !HoldsInputAttachment(var->Result()->Type())) {
+            continue;
+        }
+        auto bp = var->BindingPoint();
+        if (bp.has_value() &&
+            std::find(multisampled_binding_points.begin(), multisampled_binding_points.end(),
+                      *bp) != multisampled_binding_points.end()) {
+            vars.insert(var);
+        }
+    }
+    return vars;
+}
+
+Result<InputAttachmentSamplingMap> ResolveInputAttachmentSampling(
+    const core::ir::Module& module,
+    bool all_multisampled,
+    const std::unordered_set<const core::ir::Var*>& multisampled_vars,
+    bool check_unreached) {
+    InputAttachmentSamplingMap sampling;
+    std::vector<const core::ir::Value*> worklist;
+
+    // Seed with the module-scope input attachment variables.
+    for (auto* inst : *module.root_block) {
+        auto* var = inst->As<core::ir::Var>();
+        if (!var || !HoldsInputAttachment(var->Result()->Type())) {
+            continue;
+        }
+        InputAttachmentSampling info;
+        info.binding_point = var->BindingPoint();
+        info.multisampled = all_multisampled || multisampled_vars.count(var) != 0;
+        sampling.emplace(var->Result(), info);
+        worklist.push_back(var->Result());
+    }
+
+    // Propagate the sampling from each value to the values derived from it: instruction results
+    // that hold an input attachment (loads, lets, accesses), and the callee parameters that a
+    // user-function call passes it to.
+    while (!worklist.empty()) {
+        const core::ir::Value* value = worklist.back();
+        worklist.pop_back();
+        const InputAttachmentSampling info = sampling.at(value);
+
+        auto assign = [&](const core::ir::Value* derived) -> Result<SuccessType> {
+            auto [it, inserted] = sampling.emplace(derived, info);
+            if (inserted) {
+                worklist.push_back(derived);
+                return Success;
+            }
+            if (it->second.multisampled != info.multisampled) {
+                // A parameter can only receive one image type. DirectVariableAccess could
+                // specialize the function per root variable instead, but until it does, a helper
+                // that receives both kinds (even from different entry points) is rejected.
+                const InputAttachmentSampling& ms = info.multisampled ? info : it->second;
+                const InputAttachmentSampling& ss = info.multisampled ? it->second : info;
+                return Failure("a function parameter receives both a multisampled " +
+                               DescribeInputAttachment(ms) + " and a single-sampled " +
+                               DescribeInputAttachment(ss) +
+                               "; the SPIR-V backend cannot lower it to one image type");
+            }
+            return Success;
+        };
+
+        for (auto usage : value->UsagesUnsorted()) {
+            auto* user = usage->instruction;
+            if (auto* call = user->As<core::ir::UserCall>()) {
+                if (usage->operand_index < core::ir::UserCall::kArgsOperandOffset) {
+                    continue;
+                }
+                size_t index = usage->operand_index - core::ir::UserCall::kArgsOperandOffset;
+                auto* target = call->Target();
+                if (target && index < target->Params().Length()) {
+                    TINT_CHECK_RESULT(assign(target->Params()[index]));
+                }
+                continue;
+            }
+            for (auto* result : user->Results()) {
+                if (result && HoldsInputAttachment(result->Type())) {
+                    TINT_CHECK_RESULT(assign(result));
+                }
+            }
+        }
+    }
+
+    // Check each inputAttachmentLoad against the input attachment it reads.
+    for (auto* inst : module.Instructions()) {
+        auto* call = inst->As<core::ir::CoreBuiltinCall>();
+        if (!call || call->Func() != core::BuiltinFn::kInputAttachmentLoad ||
+            call->Args().empty()) {
+            continue;
+        }
+        InputAttachmentSampling info;
+        info.multisampled = all_multisampled;
+        auto it = sampling.find(call->Args()[0]);
+        if (it != sampling.end()) {
+            info = it->second;
+        } else if (!check_unreached) {
+            // No module-scope variable reaches this value, so it sits in dead code (for example
+            // a helper that is never called). SingleEntryPoint removes such code before it is
+            // lowered, so there is nothing to check.
+            continue;
+        }
+        bool has_sample_index = call->Args().size() > 1;
+        if (info.multisampled && !has_sample_index) {
+            return Failure("inputAttachmentLoad on a multisampled " +
+                           DescribeInputAttachment(info) + " requires an explicit sample index");
+        }
+        if (!info.multisampled && has_sample_index) {
+            return Failure("multisampled inputAttachmentLoad on a single-sampled " +
+                           DescribeInputAttachment(info) +
+                           " requires the multisampled_input_attachment option or its binding "
+                           "point in multisampled_input_attachments");
+        }
+    }
+
+    return sampling;
+}
+// tint-tbdr: end spirv-msaa-input-attachment-per-binding-resolve
+
 Result<SuccessType> BuiltinPolyfill(core::ir::Module& ir, PolyfillConfig config) {
     AssertValid(ir, "before spirv.BuiltinPolyfill");
 
-    State{ir, config}.Process();
+    // tint-tbdr: begin spirv-msaa-input-attachment-per-binding-resolve
+    // Resolve the sampling of every input attachment value before any type is replaced, so each
+    // module-scope input attachment variable, and every value derived from it, is lowered to a
+    // multisampled or a single-sampled `SubpassData` image on its own. The rerun only lowers
+    // `select`, so it skips the analysis. Unreached values fall back to the module-wide flag and
+    // are checked too, so a mismatching load fails cleanly instead of reaching an assertion.
+    State state{ir, config};
+    if (!config.rerun) {
+        TINT_CHECK_RESULT_UNWRAP(sampling, ResolveInputAttachmentSampling(
+                                               ir, config.multisampled_input_attachment,
+                                               config.multisampled_input_attachments,
+                                               /* check_unreached */ true));
+        state.input_attachment_sampling = std::move(sampling);
+    }
+    state.Process();
+    // tint-tbdr: end spirv-msaa-input-attachment-per-binding-resolve
 
     ir.properties.Add(core::ir::Property::kAllow8BitIntegers);
     ir.properties.Add(core::ir::Property::kAllowNonCoreTypes);

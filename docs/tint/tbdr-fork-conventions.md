@@ -58,13 +58,13 @@ Rules:
 | `src/tint/lang/core/core.def` | `spirv-msaa-input-attachment-overload` | 2-arg `inputAttachmentLoad(ia, sample_index)` overload (core IR table) — **must be paired with the `wgsl.def` entry below** |
 | `src/tint/lang/wgsl/wgsl.def` | `spirv-msaa-input-attachment-overload` | same 2-arg overload in the **WGSL frontend/resolver table** (see the gotcha below) |
 | `src/tint/lang/wgsl/resolver/input_attachments_extension_test.cc` | `spirv-msaa-input-attachment-overload` | resolver tests for the 1-arg and 2-arg forms |
-| `src/tint/lang/spirv/writer/common/options.h` | `spirv-msaa-input-attachment-option`, `…-option-reflect` | `multisampled_input_attachment` option + reflection |
-| `src/tint/lang/spirv/writer/raise/builtin_polyfill.h` | `spirv-msaa-input-attachment-config` | `PolyfillConfig::multisampled_input_attachment` |
-| `src/tint/lang/spirv/writer/raise/raise.cc` | `spirv-msaa-input-attachment-config` | thread the option into the polyfill config |
-| `src/tint/lang/spirv/writer/raise/builtin_polyfill.cc` | `…-type-param`, `…-replacement-callsite`, `…-load`, `…-sample-operand` | thread the flag through `ImageFromTexture`/`ReplacementType`; multisampled `SubpassData` image; emit `Sample` operand |
-| `src/tint/lang/spirv/writer/writer.cc` | `spirv-msaa-input-attachment-can-generate` | reject arity/option mismatch with a clean `Failure` (prevents an ICE) |
-| `src/tint/lang/spirv/writer/raise/builtin_polyfill_test.cc` | `spirv-msaa-input-attachment-test` | multisampled lowering test |
-| `src/tint/lang/spirv/writer/writer_test.cc` | `spirv-msaa-input-attachment-can-generate-test` | arity/option mismatch failure tests |
+| `src/tint/lang/spirv/writer/common/options.h` | `spirv-msaa-input-attachment-option`, `…-option-reflect`, `…-per-binding-option`, `…-per-binding-option-reflect`, `…-per-binding-include` | `multisampled_input_attachment` module-wide flag and the per-binding `multisampled_input_attachments` list, with reflection |
+| `src/tint/lang/spirv/writer/raise/builtin_polyfill.h` | `spirv-msaa-input-attachment-config`, `…-per-binding-config`, `…-per-binding-resolve`, `…-per-binding-include` | `PolyfillConfig` flag and variable set; `MultisampledInputAttachmentVars`, `ResolveInputAttachmentSampling` (with `check_unreached`) and its result types |
+| `src/tint/lang/spirv/writer/raise/raise.cc` | `spirv-msaa-input-attachment-config`, `…-per-binding-config`, `…-per-binding-remap` | thread the flag into the polyfill config; select the multisampled variables with `MultisampledInputAttachmentVars` before `BindingRemapper` and pass that variable set |
+| `src/tint/lang/spirv/writer/raise/builtin_polyfill.cc` | `…-type-param`, `…-replacement-callsite`, `…-load`, `…-sample-operand`, `…-per-binding-include`, `…-per-binding-resolve`, `…-per-binding-state` | per-value multisampling through `ImageFromTexture`/`ReplacementType`; the per-variable resolver; multisampled `SubpassData` image; emit `Sample` operand |
+| `src/tint/lang/spirv/writer/writer.cc` | `spirv-msaa-input-attachment-can-generate` | per-call arity check against the resolved attachment, and the mixed-parameter shape, with clean `Failure`s (prevents an ICE) |
+| `src/tint/lang/spirv/writer/raise/builtin_polyfill_test.cc` | `spirv-msaa-input-attachment-test`, `…-per-binding-test` | multisampled lowering tests, module-wide and per binding |
+| `src/tint/lang/spirv/writer/writer_test.cc` | `spirv-msaa-input-attachment-can-generate-test`, `…-per-binding-can-generate-test` | arity and mixed-shape failure tests; per-binding SPIR-V output |
 
 ### Generated files (reproduce, never hand-edit)
 
@@ -105,8 +105,7 @@ missing `wgsl.def` overload — cover new overloads with a resolver test too.
   `input_attachment`.
 - **Deferred / out of scope:** the GLSL and HLSL backends; depth/stencil-aspect
   subpass inputs; MSL MSAA subpass input (Metal exposes the sample via
-  `[[sample_id]]`, not an explicit index); a per-attachment (rather than global)
-  multisampled flag on SPIR-V.
+  `[[sample_id]]`, not an explicit index).
 
 ## Rebasing on upstream Dawn
 

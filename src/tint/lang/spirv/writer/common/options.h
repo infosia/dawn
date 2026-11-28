@@ -32,6 +32,9 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+// tint-tbdr: begin spirv-msaa-input-attachment-per-binding-include
+#include <vector>
+// tint-tbdr: end spirv-msaa-input-attachment-per-binding-include
 
 #include "src/tint/api/common/binding_point.h"
 #include "src/tint/api/common/bindings.h"
@@ -288,10 +291,21 @@ struct Options {
 
     // tint-tbdr: begin spirv-msaa-input-attachment-option
     /// Set to `true` if input attachments should be multisampled.
-    /// This is a global flag for all input attachments in the module, so single-sampled and
-    /// multisampled input attachments cannot be mixed.
+    /// This is a global flag: when it is `true`, every input attachment in the module is
+    /// multisampled, regardless of `multisampled_input_attachments`.
     bool multisampled_input_attachment = false;
     // tint-tbdr: end spirv-msaa-input-attachment-option
+
+    // tint-tbdr: begin spirv-msaa-input-attachment-per-binding-option
+    /// The binding points of the input attachments that are multisampled. An input attachment
+    /// is multisampled when `multisampled_input_attachment` is `true` or its binding point is in
+    /// this list; otherwise it is single-sampled. Single-sampled and multisampled input
+    /// attachments may be mixed in one module this way.
+    /// The binding points are the WGSL source ones (the `@group` / `@binding` written in the
+    /// shader), not the ones after the `bindings` remap: the writer translates them through the
+    /// remap before lowering.
+    std::vector<BindingPoint> multisampled_input_attachments{};
+    // tint-tbdr: end spirv-msaa-input-attachment-per-binding-option
 
     /// Any workarounds to enable/disable.
     Workarounds workarounds{};
@@ -333,6 +347,9 @@ struct Options {
                  // tint-tbdr: begin spirv-msaa-input-attachment-option-reflect
                  multisampled_input_attachment,
                  // tint-tbdr: end spirv-msaa-input-attachment-option-reflect
+                 // tint-tbdr: begin spirv-msaa-input-attachment-per-binding-option-reflect
+                 multisampled_input_attachments,
+                 // tint-tbdr: end spirv-msaa-input-attachment-per-binding-option-reflect
                  workarounds,
                  extensions,
                  depth_range_offsets,

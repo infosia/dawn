@@ -128,7 +128,9 @@ TEST_F(SpirvWriterTest, CanGenerate_InputAttachmentLoadExplicitSampleRequiresOpt
     auto result = Generate(options);
     ASSERT_NE(result, Success);
     EXPECT_EQ(result.Failure().reason,
-              "multisampled inputAttachmentLoad requires the multisampled_input_attachment option");
+              "multisampled inputAttachmentLoad on a single-sampled input_attachment at @group(1) "
+              "@binding(0) requires the multisampled_input_attachment option or its binding "
+              "point in multisampled_input_attachments");
 }
 
 TEST_F(SpirvWriterTest, CanGenerate_MultisampledInputAttachmentLoadRequiresExplicitSample) {
@@ -155,10 +157,309 @@ TEST_F(SpirvWriterTest, CanGenerate_MultisampledInputAttachmentLoadRequiresExpli
     auto result = Generate(options);
     ASSERT_NE(result, Success);
     EXPECT_EQ(result.Failure().reason,
-              "inputAttachmentLoad on a multisampled input_attachment requires an explicit sample "
-              "index");
+              "inputAttachmentLoad on a multisampled input_attachment at @group(1) @binding(0) "
+              "requires an explicit sample index");
 }
 // tint-tbdr: end spirv-msaa-input-attachment-can-generate-test
+
+// tint-tbdr: begin spirv-msaa-input-attachment-per-binding-can-generate-test
+/// Fixture helpers for the per-binding multisampled input attachment tests.
+class SpirvWriterInputAttachmentTest : public SpirvWriterTest {
+  protected:
+    core::ir::Var* dce = nullptr;
+
+    void SetUp() override {
+        SpirvWriterTest::SetUp();
+        dce = b.Var("dce", ty.ptr(core::AddressSpace::kStorage, ty.vec4f()));
+        dce->SetBindingPoint(0, 0);
+        mod.root_block->Append(dce);
+    }
+
+    core::ir::Var* InputAttachment(uint32_t group, uint32_t binding, uint32_t index) {
+        auto* ia = b.Var("ia_" + std::to_string(group) + "_" + std::to_string(binding),
+                         ty.ptr(core::AddressSpace::kHandle,
+                                ty.Get<core::type::InputAttachment>(ty.f32()),
+                                core::Access::kRead));
+        ia->SetBindingPoint(group, binding);
+        ia->SetInputAttachmentIndex(index);
+        mod.root_block->Append(ia);
+        return ia;
+    }
+
+    /// @returns the number of occurrences of @p needle in the SPIR-V disassembly
+    size_t CountInOutput(const std::string& needle) const {
+        size_t count = 0;
+        for (size_t pos = output_.find(needle); pos != std::string::npos;
+             pos = output_.find(needle, pos + needle.size())) {
+            count++;
+        }
+        return count;
+    }
+};
+
+TEST_F(SpirvWriterInputAttachmentTest, ModuleWideFlag_Multisampled) {
+    auto* ia = InputAttachment(1, 0, 0);
+    auto* ep = b.Function("main", ty.void_(), core::ir::Function::PipelineStage::kFragment);
+    b.Append(ep->Block(), [&] {
+        b.Store(dce, b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia), 0_u));
+        b.Return(ep);
+    });
+
+    Options options;
+    options.multisampled_input_attachment = true;
+    ASSERT_EQ(Generate(options), Success) << output_;
+    EXPECT_INST("OpTypeImage %float SubpassData 0 0 1 2 Unknown");
+    EXPECT_EQ(CountInOutput("OpTypeImage"), 1u) << output_;
+    EXPECT_EQ(CountInOutput(" Sample "), 1u) << output_;
+}
+
+TEST_F(SpirvWriterInputAttachmentTest, ModuleWideFlagUnset_SingleSampled) {
+    auto* ia = InputAttachment(1, 0, 0);
+    auto* ep = b.Function("main", ty.void_(), core::ir::Function::PipelineStage::kFragment);
+    b.Append(ep->Block(), [&] {
+        b.Store(dce, b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia)));
+        b.Return(ep);
+    });
+
+    Options options;
+    ASSERT_EQ(Generate(options), Success) << output_;
+    EXPECT_INST("OpTypeImage %float SubpassData 0 0 0 2 Unknown");
+    EXPECT_EQ(CountInOutput(" Sample "), 0u) << output_;
+}
+
+TEST_F(SpirvWriterInputAttachmentTest, List_Multisampled) {
+    auto* ia = InputAttachment(1, 0, 0);
+    auto* ep = b.Function("main", ty.void_(), core::ir::Function::PipelineStage::kFragment);
+    b.Append(ep->Block(), [&] {
+        b.Store(dce, b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia), 0_u));
+        b.Return(ep);
+    });
+
+    Options options;
+    options.multisampled_input_attachments = {{1, 0}};
+    ASSERT_EQ(Generate(options), Success) << output_;
+    EXPECT_INST("OpTypeImage %float SubpassData 0 0 1 2 Unknown");
+    EXPECT_EQ(CountInOutput("OpTypeImage"), 1u) << output_;
+    EXPECT_EQ(CountInOutput(" Sample "), 1u) << output_;
+}
+
+TEST_F(SpirvWriterInputAttachmentTest, List_MixedSameType) {
+    auto* ia_ms = InputAttachment(1, 0, 0);
+    auto* ia_ss = InputAttachment(1, 1, 1);
+    auto* ep = b.Function("main", ty.void_(), core::ir::Function::PipelineStage::kFragment);
+    b.Append(ep->Block(), [&] {
+        auto* ms = b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia_ms), 0_u);
+        auto* ss = b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia_ss));
+        b.Store(dce, b.Add(ms, ss));
+        b.Return(ep);
+    });
+
+    Options options;
+    options.multisampled_input_attachments = {{1, 0}};
+    ASSERT_EQ(Generate(options), Success) << output_;
+    EXPECT_INST("OpTypeImage %float SubpassData 0 0 1 2 Unknown");
+    EXPECT_INST("OpTypeImage %float SubpassData 0 0 0 2 Unknown");
+    EXPECT_EQ(CountInOutput("OpTypeImage"), 2u) << output_;
+    EXPECT_EQ(CountInOutput("OpImageRead"), 2u) << output_;
+    // Only the multisampled load carries the Sample image operand.
+    EXPECT_EQ(CountInOutput(" Sample "), 1u) << output_;
+}
+
+TEST_F(SpirvWriterInputAttachmentTest, List_MixedThroughHelper) {
+    auto* ia_ms = InputAttachment(1, 0, 0);
+    auto* ia_ss = InputAttachment(1, 1, 1);
+
+    auto* t = b.FunctionParam("t", ty.Get<core::type::InputAttachment>(ty.f32()));
+    auto* s = b.FunctionParam("s", ty.u32());
+    auto* helper = b.Function("helper", ty.vec4f());
+    helper->SetParams({t, s});
+    b.Append(helper->Block(), [&] {
+        b.Return(helper, b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, t, s));
+    });
+
+    auto* ep = b.Function("main", ty.void_(), core::ir::Function::PipelineStage::kFragment);
+    b.Append(ep->Block(), [&] {
+        auto* ms = b.Call(ty.vec4f(), helper, b.Load(ia_ms), 0_u);
+        auto* ss = b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia_ss));
+        b.Store(dce, b.Add(ms, ss));
+        b.Return(ep);
+    });
+
+    Options options;
+    options.multisampled_input_attachments = {{1, 0}};
+    ASSERT_EQ(Generate(options), Success) << output_;
+    EXPECT_INST("OpTypeImage %float SubpassData 0 0 1 2 Unknown");
+    EXPECT_INST("OpTypeImage %float SubpassData 0 0 0 2 Unknown");
+    EXPECT_EQ(CountInOutput(" Sample "), 1u) << output_;
+}
+
+TEST_F(SpirvWriterInputAttachmentTest, List_UsesSourceBindingPoints) {
+    // The list holds WGSL source binding points; the writer translates them through the
+    // `bindings` remap before lowering.
+    auto* ia_ms = InputAttachment(1, 0, 0);
+    auto* ia_ss = InputAttachment(1, 1, 1);
+    auto* ep = b.Function("main", ty.void_(), core::ir::Function::PipelineStage::kFragment);
+    b.Append(ep->Block(), [&] {
+        auto* ms = b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia_ms), 0_u);
+        auto* ss = b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia_ss));
+        b.Store(dce, b.Add(ms, ss));
+        b.Return(ep);
+    });
+
+    Options options;
+    // Swap the two input attachments' bindings, so a list keyed to the remapped binding points
+    // would select the wrong attachment.
+    options.bindings.input_attachment[{1, 0}] = {1, 1};
+    options.bindings.input_attachment[{1, 1}] = {1, 0};
+    options.multisampled_input_attachments = {{1, 0}};
+    ASSERT_EQ(Generate(options), Success) << output_;
+    EXPECT_EQ(CountInOutput("OpTypeImage"), 2u) << output_;
+    EXPECT_EQ(CountInOutput(" Sample "), 1u) << output_;
+}
+
+TEST_F(SpirvWriterInputAttachmentTest, List_ListedLoadRequiresSampleIndex) {
+    auto* ia_ms = InputAttachment(1, 0, 0);
+    auto* ia_ss = InputAttachment(1, 1, 1);
+    auto* ep = b.Function("main", ty.void_(), core::ir::Function::PipelineStage::kFragment);
+    b.Append(ep->Block(), [&] {
+        // The single-sampled load is fine; the listed one is read without a sample index.
+        auto* ss = b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia_ss));
+        auto* ms = b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia_ms));
+        b.Store(dce, b.Add(ms, ss));
+        b.Return(ep);
+    });
+
+    Options options;
+    options.multisampled_input_attachments = {{1, 0}};
+    auto result = Generate(options);
+    ASSERT_NE(result, Success);
+    EXPECT_EQ(result.Failure().reason,
+              "inputAttachmentLoad on a multisampled input_attachment at @group(1) @binding(0) "
+              "requires an explicit sample index");
+}
+
+TEST_F(SpirvWriterInputAttachmentTest, List_UnlistedLoadRejectsSampleIndex) {
+    auto* ia_ms = InputAttachment(1, 0, 0);
+    auto* ia_ss = InputAttachment(1, 1, 1);
+    auto* ep = b.Function("main", ty.void_(), core::ir::Function::PipelineStage::kFragment);
+    b.Append(ep->Block(), [&] {
+        auto* ms = b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia_ms), 0_u);
+        auto* ss = b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia_ss), 0_u);
+        b.Store(dce, b.Add(ms, ss));
+        b.Return(ep);
+    });
+
+    Options options;
+    options.multisampled_input_attachments = {{1, 0}};
+    auto result = Generate(options);
+    ASSERT_NE(result, Success);
+    EXPECT_EQ(result.Failure().reason,
+              "multisampled inputAttachmentLoad on a single-sampled input_attachment at @group(1) "
+              "@binding(1) requires the multisampled_input_attachment option or its binding "
+              "point in multisampled_input_attachments");
+}
+
+TEST_F(SpirvWriterInputAttachmentTest, List_ParameterReceivesBothKinds) {
+    auto* ia_ms = InputAttachment(1, 0, 0);
+    auto* ia_ss = InputAttachment(1, 1, 1);
+
+    auto* t = b.FunctionParam("t", ty.Get<core::type::InputAttachment>(ty.f32()));
+    auto* helper = b.Function("helper", ty.vec4f());
+    helper->SetParams({t});
+    b.Append(helper->Block(), [&] {
+        b.Return(helper, b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, t));
+    });
+
+    auto* ep = b.Function("main", ty.void_(), core::ir::Function::PipelineStage::kFragment);
+    b.Append(ep->Block(), [&] {
+        auto* ms = b.Call(ty.vec4f(), helper, b.Load(ia_ms));
+        auto* ss = b.Call(ty.vec4f(), helper, b.Load(ia_ss));
+        b.Store(dce, b.Add(ms, ss));
+        b.Return(ep);
+    });
+
+    Options options;
+    options.multisampled_input_attachments = {{1, 0}};
+    auto result = Generate(options);
+    ASSERT_NE(result, Success);
+    EXPECT_EQ(result.Failure().reason,
+              "a function parameter receives both a multisampled input_attachment at @group(1) "
+              "@binding(0) and a single-sampled input_attachment at @group(1) @binding(1); the "
+              "SPIR-V backend cannot lower it to one image type");
+}
+TEST_F(SpirvWriterInputAttachmentTest, List_RemapOntoUndeclaredListedPoint) {
+    // The list names (1, 5), which this module does not declare. The single-sampled input
+    // attachment at (1, 1) is remapped onto (1, 5); it must stay single-sampled, because the
+    // list is matched against source binding points before the remap.
+    auto* ia_ss = InputAttachment(1, 1, 0);
+    auto* ep = b.Function("main", ty.void_(), core::ir::Function::PipelineStage::kFragment);
+    b.Append(ep->Block(), [&] {
+        b.Store(dce, b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia_ss)));
+        b.Return(ep);
+    });
+
+    Options options;
+    options.bindings.input_attachment[{1, 1}] = {1, 5};
+    options.multisampled_input_attachments = {{1, 5}};
+    ASSERT_EQ(Generate(options), Success) << output_;
+    EXPECT_INST("OpTypeImage %float SubpassData 0 0 0 2 Unknown");
+    EXPECT_EQ(CountInOutput("OpTypeImage"), 1u) << output_;
+    EXPECT_EQ(CountInOutput(" Sample "), 0u) << output_;
+    EXPECT_INST("OpDecorate %ia_1_1 Binding 5");
+}
+
+TEST_F(SpirvWriterInputAttachmentTest, List_RemapOntoListedSourcePoint) {
+    // The multisampled input attachment at (1, 0) moves to (1, 7), and the single-sampled one at
+    // (1, 1) moves onto (1, 0), the listed source point. Each keeps its own sampling.
+    auto* ia_ms = InputAttachment(1, 0, 0);
+    auto* ia_ss = InputAttachment(1, 1, 1);
+    auto* ep = b.Function("main", ty.void_(), core::ir::Function::PipelineStage::kFragment);
+    b.Append(ep->Block(), [&] {
+        auto* ms = b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia_ms), 0_u);
+        auto* ss = b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia_ss));
+        b.Store(dce, b.Add(ms, ss));
+        b.Return(ep);
+    });
+
+    Options options;
+    options.bindings.input_attachment[{1, 0}] = {1, 7};
+    options.bindings.input_attachment[{1, 1}] = {1, 0};
+    options.multisampled_input_attachments = {{1, 0}};
+    ASSERT_EQ(Generate(options), Success) << output_;
+    EXPECT_INST("OpTypeImage %float SubpassData 0 0 1 2 Unknown");
+    EXPECT_INST("OpTypeImage %float SubpassData 0 0 0 2 Unknown");
+    EXPECT_EQ(CountInOutput(" Sample "), 1u) << output_;
+    EXPECT_INST("OpDecorate %ia_1_0 Binding 7");
+    EXPECT_INST("OpDecorate %ia_1_1 Binding 0");
+}
+
+TEST_F(SpirvWriterInputAttachmentTest, List_DeadHelperIsNotChecked) {
+    // A helper that is never called reads its parameter with the 2-arg load. No module-scope
+    // variable reaches the parameter, so CanGenerate does not check it, and SingleEntryPoint
+    // removes the helper before lowering.
+    auto* ia_ms = InputAttachment(1, 0, 0);
+
+    auto* t = b.FunctionParam("t", ty.Get<core::type::InputAttachment>(ty.f32()));
+    auto* s = b.FunctionParam("s", ty.u32());
+    auto* dead = b.Function("dead", ty.vec4f());
+    dead->SetParams({t, s});
+    b.Append(dead->Block(), [&] {
+        b.Return(dead, b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, t, s));
+    });
+
+    auto* ep = b.Function("main", ty.void_(), core::ir::Function::PipelineStage::kFragment);
+    b.Append(ep->Block(), [&] {
+        b.Store(dce, b.Call(ty.vec4f(), core::BuiltinFn::kInputAttachmentLoad, b.Load(ia_ms), 0_u));
+        b.Return(ep);
+    });
+
+    Options options;
+    options.multisampled_input_attachments = {{1, 0}};
+    ASSERT_EQ(Generate(options), Success) << output_;
+    EXPECT_INST("OpTypeImage %float SubpassData 0 0 1 2 Unknown");
+    EXPECT_EQ(CountInOutput(" Sample "), 1u) << output_;
+}
+// tint-tbdr: end spirv-msaa-input-attachment-per-binding-can-generate-test
 
 TEST_F(SpirvWriterTest, EntryPoint_InputLocation_ExceedsMax) {
     auto* f = b.FragmentFunction("my_func", ty.void_());

@@ -85,6 +85,16 @@ Result<SuccessType> Raise(core::ir::Module& module, const Options& options) {
     RemapperData remapper_data{};
     PopulateRemapperAndMultiplanarOptions(options, remapper_data, multiplanar_map);
 
+    // tint-tbdr: begin spirv-msaa-input-attachment-per-binding-remap
+    // `Options::multisampled_input_attachments` holds WGSL source binding points. Select the
+    // multisampled input attachment variables by their source binding points now, before
+    // BindingRemapper moves them, and hand the variables (not binding points) to BuiltinPolyfill.
+    // A remap can then never move another variable onto a listed point, and the selection
+    // matches the one CanGenerate makes with the same helper on the source module.
+    auto multisampled_input_attachment_vars =
+        raise::MultisampledInputAttachmentVars(module, options.multisampled_input_attachments);
+    // tint-tbdr: end spirv-msaa-input-attachment-per-binding-remap
+
     TINT_CHECK_RESULT(core::ir::transform::BindingRemapper(module, remapper_data));
 
     if (!options.disable_robustness) {
@@ -233,6 +243,9 @@ Result<SuccessType> Raise(core::ir::Module& module, const Options& options) {
         // tint-tbdr: begin spirv-msaa-input-attachment-config
         .multisampled_input_attachment = options.multisampled_input_attachment,
         // tint-tbdr: end spirv-msaa-input-attachment-config
+        // tint-tbdr: begin spirv-msaa-input-attachment-per-binding-config
+        .multisampled_input_attachments = multisampled_input_attachment_vars,
+        // tint-tbdr: end spirv-msaa-input-attachment-per-binding-config
     };
     TINT_CHECK_RESULT(raise::BuiltinPolyfill(module, config));
     TINT_CHECK_RESULT(raise::ExpandImplicitSplats(module));
